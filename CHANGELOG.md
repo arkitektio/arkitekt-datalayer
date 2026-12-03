@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v3.2.0 (2026-12-03)
+
+### Features
+
+- The zarr and parquet upload grants say which region to sign for
+  ([`f317eae`](https://github.com/arkitektio/arkitekt-datalayer/commit/f317eae076eca5670ad20e1835790201e3c2e0ee))
+
+
 ## v3.1.0 (2026-11-26)
 
 ### Features
