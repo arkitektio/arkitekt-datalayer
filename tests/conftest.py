@@ -257,7 +257,9 @@ def client_s3(backend_stack: Stack) -> S3ClientFactory:
             aws_access_key_id=grant["accessKey"],
             aws_secret_access_key=grant["secretKey"],
             aws_session_token=grant["sessionToken"],
-            region_name="us-east-1",
+            # Sign for the region the grant names, as a client must; older
+            # grant queries in these tests do not ask for it.
+            region_name=grant.get("region") or "us-east-1",
             config=Config(signature_version="s3v4"),
         )
 

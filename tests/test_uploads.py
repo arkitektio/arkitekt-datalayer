@@ -17,12 +17,12 @@ from tests.conftest import Execute, S3ClientFactory
 REQUEST_MEDIA = "mutation($name: String!, $size: ByteCount!) { requestMediaUpload(input: {originalFileName: $name, fileSize: $size}) { accessKey secretKey sessionToken bucket key store maxBytes } }"
 FINISH_MEDIA = "mutation($id: String!) { finishMediaUpload(input: {storeId: $id}) { id sizeBytes } }"
 MEDIA_ACCESS = "mutation($id: String!) { requestMediaAccess(input: {storeId: $id}) { accessKey secretKey sessionToken bucket key } }"
-REQUEST_ZARR = "mutation { requestZarrUpload(input: {}) { accessKey secretKey sessionToken bucket key store } }"
+REQUEST_ZARR = "mutation { requestZarrUpload(input: {}) { accessKey secretKey sessionToken bucket key store region } }"
 FINISH_ZARR = "mutation($id: String!) { finishZarrUpload(input: {storeId: $id}) { id shape chunks dtype sizeBytes } }"
 REFRESH_ZARR = (
     "mutation($id: String!) { refreshZarrUpload(input: {storeId: $id}) { key store } }"
 )
-REQUEST_PARQUET = "mutation { requestParquetUpload(input: {}) { accessKey secretKey sessionToken bucket key store } }"
+REQUEST_PARQUET = "mutation { requestParquetUpload(input: {}) { accessKey secretKey sessionToken bucket key store region } }"
 FINISH_PARQUET = "mutation($id: String!) { finishParquetUpload(input: {storeId: $id}) { id sizeBytes path } }"
 REQUEST_FABRIKS = "mutation { requestFabriksUpload { accessKey secretKey sessionToken bucket key store } }"
 
@@ -104,6 +104,9 @@ async def test_a_zarr_grant_covers_its_prefix_and_finish_reads_the_array(
     aexecute: Execute, datalayer: Datalayer, client_s3: S3ClientFactory
 ) -> None:
     grant = (await aexecute(REQUEST_ZARR)).data["requestZarrUpload"]
+    # The region is part of a SigV4 signature: a client writing straight to the
+    # store signs with the one the grant names (`client_s3` does).
+    assert grant["region"] == datalayer.config.region
     s3 = client_s3(grant)
     prefix = grant["key"].rstrip("/")
 
@@ -157,6 +160,7 @@ async def test_a_parquet_finish_reads_the_columns_off_the_file(
         f"COPY (SELECT 1::INTEGER AS a, 'x' AS b) TO '{target}' (FORMAT PARQUET, COMPRESSION ZSTD);"
     )
     grant = (await aexecute(REQUEST_PARQUET)).data["requestParquetUpload"]
+    assert grant["region"]
     client_s3(grant).put_object(
         Bucket=grant["bucket"], Key=grant["key"], Body=target.read_bytes()
     )

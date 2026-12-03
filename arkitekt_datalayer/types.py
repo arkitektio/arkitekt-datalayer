@@ -377,6 +377,9 @@ class BigFileUploadGrant:
 class ZarrUploadGrant:
     """Temporary S3 credentials for a Zarr upload."""
 
+    region: str = strawberry.field(
+        description="The S3 region to sign requests for: SigV4 puts it in the credential scope, so a client writing straight to the store cannot sign without it"
+    )
     status: str
     access_key: str
     secret_key: str
@@ -400,6 +403,9 @@ class ZarrUploadGrant:
 class ParquetUploadGrant:
     """Temporary S3 credentials for a parquet upload."""
 
+    region: str = strawberry.field(
+        description="The S3 region to sign requests for: SigV4 puts it in the credential scope, so a client writing straight to the store cannot sign without it"
+    )
     status: str
     access_key: str
     secret_key: str
