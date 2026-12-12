@@ -14,7 +14,8 @@ from arkitekt_datalayer import base_models, sporadik
 from arkitekt_datalayer import digest as digests
 from arkitekt_datalayer import fabriks as fabriks_format
 from arkitekt_datalayer import konnektion as konnektion_format
-from arkitekt_datalayer.datalayer import AccessGrant, Datalayer
+from arkitekt_datalayer.datalayer import AccessGrant, Datalayer, load_config
+from arkitekt_datalayer.tiers import StorageTier
 
 if TYPE_CHECKING:
     from types_boto3_s3.type_defs import FileobjTypeDef
@@ -198,6 +199,35 @@ class DatalayerStore(models.Model):
             "`purge_orphaned_stores` re-checks for referrers before deleting anything, and clears this again if the store was re-attached in the meantime"
         ),
     )
+    tier = models.CharField(
+        max_length=16,
+        choices=StorageTier.choices,
+        default=StorageTier.HOT,
+        db_default=StorageTier.HOT,
+        help_text="The tier this store should be in. `apply_tiers` moves its bytes there",
+    )
+    placed_tier = models.CharField(
+        max_length=16,
+        choices=StorageTier.choices,
+        default=StorageTier.HOT,
+        db_default=StorageTier.HOT,
+        help_text="The tier this store's bytes are in now",
+    )
+    tiered_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When the bytes reached `placed_tier`. Null: never moved",
+    )
+    thaw_requested_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When a readable copy of this store's frozen objects was asked for. Null while none is pending",
+    )
+    thawed_until = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Until when a thawed copy is readable. A store in a frozen tier is unreadable outside it",
+    )
     # `db_default` for the reason `populated` gives: raw SQL inserts never see a Python default.
     created_at = models.DateTimeField(
         auto_now_add=True,
@@ -245,6 +275,88 @@ class DatalayerStore(models.Model):
             raise PermissionError(
                 f"{type(self).__name__} {self.pk} belongs to deleted data, so it is not readable."
             )
+        if self.frozen():
+            raise PermissionError(
+                f"{type(self).__name__} {self.pk} is archived in a class that must be thawed before it is read."
+            )
+
+    def frozen(self) -> bool:
+        """Whether the bytes sit in a class that must be restored to be read, with no thawed copy."""
+        placement = load_config().tiers.of(self.placed_tier)
+        if placement is None or not placement.needs_restore:
+            return False
+        return self.thawed_until is None or self.thawed_until <= timezone.now()
+
+    def set_tier(self, tier: str) -> None:
+        """Ask for ``tier``. A move the object store has nothing to do for lands at once; others wait for `apply_tiers`."""
+        self.tier = tier
+        fields = ["tier"]
+        placements = load_config().tiers
+        source, target = placements.of(self.placed_tier), placements.of(tier)
+        if target is None or (
+            source is not None and source.storage_class == target.storage_class
+        ):
+            self.placed_tier, self.tiered_at = tier, timezone.now()
+            fields += ["placed_tier", "tiered_at"]
+        self.save(update_fields=fields)
+
+    def thaw(self, datalayer: Datalayer | None = None) -> int:
+        """Ask for a readable copy of the frozen bytes, and return how many objects were asked for.
+
+        `apply_tiers` records when the copy is ready, in ``thawed_until``.
+        """
+        placement = load_config().tiers.of(self.placed_tier)
+        if placement is None or not placement.needs_restore:
+            return 0
+        asked = (datalayer or Datalayer()).restore_objects(
+            self.bucket,
+            self.key,
+            prefix=self.is_prefix,
+            days=placement.restore_days,
+            speed=placement.restore_tier,
+        )
+        self.thaw_requested_at = timezone.now()
+        self.save(update_fields=["thaw_requested_at"])
+        return asked
+
+    def settle_tier(self, datalayer: Datalayer) -> str:
+        """Take one step towards ``tier``: record a finished thaw, thaw what must be, move the bytes.
+
+        Returns what happened: ``thawing``, ``settled`` or ``moved``.
+        """
+        if self.thaw_requested_at is not None:
+            until = datalayer.readable_until(
+                self.bucket, self.key, prefix=self.is_prefix
+            )
+            if until is None:
+                return "thawing"
+            self.thawed_until, self.thaw_requested_at = until, None
+            self.save(update_fields=["thawed_until", "thaw_requested_at"])
+        if self.tier == self.placed_tier:
+            return "settled"
+        placements = datalayer.config.tiers
+        source, target = placements.of(self.placed_tier), placements.of(self.tier)
+        if target is not None and (
+            source is None or source.storage_class != target.storage_class
+        ):
+            # A frozen object cannot be copied: thaw it first, move it on a later run.
+            if self.frozen():
+                if self.thaw_requested_at is None:
+                    self.thaw(datalayer)
+                return "thawing"
+            datalayer.restyle_objects(
+                self.bucket,
+                self.key,
+                prefix=self.is_prefix,
+                storage_class=target.storage_class,
+            )
+        self.placed_tier, self.tiered_at, self.thawed_until = (
+            self.tier,
+            timezone.now(),
+            None,
+        )
+        self.save(update_fields=["placed_tier", "tiered_at", "thawed_until"])
+        return "moved"
 
     def grant_read_access(self, datalayer: Datalayer) -> AccessGrant:
         """Return temporary credentials for reading this store."""

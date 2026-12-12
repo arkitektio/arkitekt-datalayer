@@ -3,12 +3,13 @@ import hashlib
 import json
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, TypeVar, cast
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
@@ -19,6 +20,7 @@ from arkitekt_datalayer import fabriks as fabriks_format
 from arkitekt_datalayer import konnektion as konnektion_format
 from arkitekt_datalayer import kulisse as kulisse_format
 from arkitekt_datalayer import quota as quota_module
+from arkitekt_datalayer import tiers as tier_module
 from arkitekt_datalayer.configuration import KulissePolicySettings
 from arkitekt_datalayer.digest import CompositeHasher, part_size_for
 
@@ -153,6 +155,11 @@ class DatalayerConfig(BaseModel):
         7,
         validation_alias=AliasChoices("STORE_GRACE_DAYS", "store_grace_days"),
         description="How long an orphaned store is kept before `purge_orphaned_stores` deletes its bytes. Long enough that an accidental delete is noticed and recoverable.",
+    )
+    tiers: tier_module.TierPlacements = Field(
+        default_factory=tier_module.TierPlacements,
+        validation_alias=AliasChoices("TIERS", "tiers"),
+        description="What each storage tier is on this object store. A tier left unset is only recorded.",
     )
 
     abandoned_upload_grace_seconds: int = Field(
@@ -2655,6 +2662,78 @@ class Datalayer:
         # missed by the listing above, so clear it too. Deleting an absent key is a no-op.
         self.delete_object(bucket_key, object_path)
         return deleted
+
+    def object_keys(
+        self, bucket_key: str, object_path: str, *, prefix: bool
+    ) -> Iterator[str]:
+        """Every full key a store holds: its one object, or everything under its prefix."""
+        conf = self.get_bucket_config(bucket_key)
+        full = self.build_object_key(bucket_key, object_path)
+        if not prefix:
+            yield full
+            return
+        paginator = self._s3.get_paginator("list_objects_v2")
+        for page in paginator.paginate(
+            Bucket=conf.bucket, Prefix=full.rstrip("/") + "/"
+        ):
+            for item in page.get("Contents", []):
+                if "Key" in item:
+                    yield item["Key"]
+
+    def restyle_objects(
+        self, bucket_key: str, object_path: str, *, prefix: bool, storage_class: str
+    ) -> int:
+        """Rewrite a store's objects in place into ``storage_class``, and return how many."""
+        bucket = self.get_bucket_config(bucket_key).bucket
+        moved = 0
+        for key in self.object_keys(bucket_key, object_path, prefix=prefix):
+            # The managed copy: multipart past 5 GB, where a plain CopyObject is refused.
+            self._s3.copy(
+                {"Bucket": bucket, "Key": key},
+                bucket,
+                key,
+                ExtraArgs={"StorageClass": storage_class, "MetadataDirective": "COPY"},
+            )
+            moved += 1
+        return moved
+
+    def restore_objects(
+        self, bucket_key: str, object_path: str, *, prefix: bool, days: int, speed: str
+    ) -> int:
+        """Ask for a readable copy of each of a store's frozen objects; return how many were asked."""
+        bucket = self.get_bucket_config(bucket_key).bucket
+        asked = 0
+        for key in self.object_keys(bucket_key, object_path, prefix=prefix):
+            try:
+                self._s3.restore_object(
+                    Bucket=bucket,
+                    Key=key,
+                    RestoreRequest={
+                        "Days": days,
+                        "GlacierJobParameters": {"Tier": speed},  # type: ignore[typeddict-item] -- a str the config names
+                    },
+                )
+                asked += 1
+            except ClientError as error:
+                # Asked already, or not frozen: nothing to ask for.
+                code = error.response.get("Error", {}).get("Code")
+                if code not in ("RestoreAlreadyInProgress", "InvalidObjectState"):
+                    raise
+        return asked
+
+    def readable_until(
+        self, bucket_key: str, object_path: str, *, prefix: bool
+    ) -> datetime.datetime | None:
+        """Until when every object of a store is readable; None while any is still frozen."""
+        bucket = self.get_bucket_config(bucket_key).bucket
+        until = datetime.datetime.max.replace(tzinfo=datetime.UTC)
+        for key in self.object_keys(bucket_key, object_path, prefix=prefix):
+            head = self._s3.head_object(Bucket=bucket, Key=key)
+            this = tier_module.restored_until(cast(dict, head))
+            if this is None:
+                return None
+            until = min(until, this)
+        return until
 
     def abort_incomplete_uploads(
         self, bucket_key: str, object_path: str, *, prefix: bool

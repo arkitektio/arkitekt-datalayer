@@ -19,6 +19,7 @@ from pydantic import BaseModel, ByteSize, ConfigDict, Field
 
 from arkitekt_datalayer.kulisse import DEFAULT_EXTENSIONS, KulissePolicy
 from arkitekt_datalayer.quota import QuotaConfig
+from arkitekt_datalayer.tiers import TierPlacements
 
 
 class DatalayerBucket(BaseModel):
@@ -115,6 +116,10 @@ class DatalayerSettings(BaseModel):
     store_grace_days: int = Field(
         default=7,
         description="How long an orphaned store is kept before `purge_orphaned_stores` deletes its bytes.",
+    )
+    tiers: TierPlacements = Field(
+        default_factory=TierPlacements,
+        description="What each storage tier is on this object store. A tier left unset is only recorded.",
     )
 
     media: DatalayerBucket | None = Field(

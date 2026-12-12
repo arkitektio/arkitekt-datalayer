@@ -1,3 +1,5 @@
+import datetime
+from enum import Enum
 from typing import cast
 
 import kante
@@ -8,6 +10,14 @@ from strawberry.scalars import JSON
 from arkitekt_datalayer import base_models, models
 from arkitekt_datalayer.datalayer import get_current_datalayer
 from arkitekt_datalayer.scalars import ByteCount
+
+
+@strawberry.enum(description="How hot a store's bytes are kept.")
+class StorageTier(Enum):
+    HOT = "hot"
+    COOL = "cool"
+    ARCHIVE = "archive"
+    AUTO = "auto"
 
 
 @kante.pydantic_type(
@@ -433,6 +443,13 @@ class BigFileStore:
     path: str
     bucket: str
     key: str
+    tier: StorageTier = strawberry.field(description="The tier this store should be in")
+    placed_tier: StorageTier = strawberry.field(
+        description="The tier its bytes are in now; differs from `tier` while a move is pending"
+    )
+    thawed_until: datetime.datetime | None = strawberry.field(
+        description="Until when a thawed copy of archived bytes is readable"
+    )
     max_bytes: ByteCount | None = strawberry.field(
         description="The byte budget the upload grant advertised for this store. Advertised, not enforced: a session policy bounds what a credential may write, never how much, so a store may exceed this"
     )
@@ -468,6 +485,13 @@ class MediaStore:
     path: str
     bucket: str
     key: str
+    tier: StorageTier = strawberry.field(description="The tier this store should be in")
+    placed_tier: StorageTier = strawberry.field(
+        description="The tier its bytes are in now; differs from `tier` while a move is pending"
+    )
+    thawed_until: datetime.datetime | None = strawberry.field(
+        description="Until when a thawed copy of archived bytes is readable"
+    )
     max_bytes: ByteCount | None = strawberry.field(
         description="The byte budget the upload grant advertised for this store. Advertised, not enforced: a session policy bounds what a credential may write, never how much, so a store may exceed this"
     )
@@ -564,6 +588,13 @@ class SparseStore:
     path: str
     bucket: str
     key: str
+    tier: StorageTier = strawberry.field(description="The tier this store should be in")
+    placed_tier: StorageTier = strawberry.field(
+        description="The tier its bytes are in now; differs from `tier` while a move is pending"
+    )
+    thawed_until: datetime.datetime | None = strawberry.field(
+        description="Until when a thawed copy of archived bytes is readable"
+    )
     max_bytes: ByteCount | None = strawberry.field(
         description="The byte budget the upload grant advertised for this store. Advertised, not enforced: a session policy bounds what a credential may write, never how much, so a store may exceed this"
     )
@@ -613,6 +644,13 @@ class FabriksStore:
     path: str
     bucket: str
     key: str
+    tier: StorageTier = strawberry.field(description="The tier this store should be in")
+    placed_tier: StorageTier = strawberry.field(
+        description="The tier its bytes are in now; differs from `tier` while a move is pending"
+    )
+    thawed_until: datetime.datetime | None = strawberry.field(
+        description="Until when a thawed copy of archived bytes is readable"
+    )
     max_bytes: ByteCount | None = strawberry.field(
         description="The byte budget the upload grant advertised for this store. Advertised, not enforced: a session policy bounds what a credential may write, never how much, so a store may exceed this"
     )
@@ -648,6 +686,13 @@ class KonnektionStore:
     path: str
     bucket: str
     key: str
+    tier: StorageTier = strawberry.field(description="The tier this store should be in")
+    placed_tier: StorageTier = strawberry.field(
+        description="The tier its bytes are in now; differs from `tier` while a move is pending"
+    )
+    thawed_until: datetime.datetime | None = strawberry.field(
+        description="Until when a thawed copy of archived bytes is readable"
+    )
     max_bytes: ByteCount | None = strawberry.field(
         description="The byte budget the upload grant advertised for this store. Advertised, not enforced: a session policy bounds what a credential may write, never how much, so a store may exceed this"
     )
@@ -683,6 +728,13 @@ class ZarrStore:
     path: str
     bucket: str
     key: str
+    tier: StorageTier = strawberry.field(description="The tier this store should be in")
+    placed_tier: StorageTier = strawberry.field(
+        description="The tier its bytes are in now; differs from `tier` while a move is pending"
+    )
+    thawed_until: datetime.datetime | None = strawberry.field(
+        description="Until when a thawed copy of archived bytes is readable"
+    )
     max_bytes: ByteCount | None = strawberry.field(
         description="The byte budget the upload grant advertised for this store. Advertised, not enforced: a session policy bounds what a credential may write, never how much, so a store may exceed this"
     )
@@ -724,6 +776,13 @@ class ParquetStore:
     path: str
     bucket: str
     key: str
+    tier: StorageTier = strawberry.field(description="The tier this store should be in")
+    placed_tier: StorageTier = strawberry.field(
+        description="The tier its bytes are in now; differs from `tier` while a move is pending"
+    )
+    thawed_until: datetime.datetime | None = strawberry.field(
+        description="Until when a thawed copy of archived bytes is readable"
+    )
     max_bytes: ByteCount | None = strawberry.field(
         description="The byte budget the upload grant advertised for this store. Advertised, not enforced: a session policy bounds what a credential may write, never how much, so a store may exceed this"
     )
@@ -824,6 +883,13 @@ class KulisseStore:
     path: str
     bucket: str
     key: str
+    tier: StorageTier = strawberry.field(description="The tier this store should be in")
+    placed_tier: StorageTier = strawberry.field(
+        description="The tier its bytes are in now; differs from `tier` while a move is pending"
+    )
+    thawed_until: datetime.datetime | None = strawberry.field(
+        description="Until when a thawed copy of archived bytes is readable"
+    )
     max_bytes: ByteCount | None = strawberry.field(
         description="The byte budget the upload grant advertised for this store. Advertised, not enforced: a session policy bounds what a credential may write, never how much, so a store may exceed this"
     )
