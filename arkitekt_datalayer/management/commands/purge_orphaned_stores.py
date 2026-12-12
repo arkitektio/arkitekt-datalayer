@@ -104,7 +104,7 @@ class Command(BaseCommand):
                 purged += 1
                 objects_deleted += outcome
 
-        # The manager is polymorphic, so each row arrives as its real subclass and `is_prefix`
+        # The manager returns each row as its kind, so `is_prefix`
         # can be read straight off it -- a zarr knows to list-and-batch, everything else does
         # not have to care.
         for store in candidates:

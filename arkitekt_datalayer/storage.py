@@ -60,7 +60,7 @@ def referrers_of(store: DatalayerStore) -> list[tuple[str, int]]:
     """
     # The base class's related_objects would miss the subclass-specific referrers: `File.store`
     # points at `BigFileStore`, not at `DatalayerStore`.
-    real = store.get_real_instance() if hasattr(store, "get_real_instance") else store
+    real = store.as_kind()
 
     found = []
     for relation in real._meta.related_objects:

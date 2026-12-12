@@ -44,7 +44,7 @@ def _purge_after_commit(sender: type, instance: object, **kwargs: Any) -> None:
 
 
 def connect() -> None:
-    """Connect the receiver to every store class (a polymorphic delete sends per concrete class)."""
+    """Connect the receiver to every store class (a delete sends per concrete class, base row too)."""
     post_delete.connect(
         _purge_after_commit, dispatch_uid="arkitekt_datalayer.purge_after_commit"
     )

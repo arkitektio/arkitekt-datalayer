@@ -10,7 +10,6 @@ ALLOWED_HOSTS: list[str] = ["*"]
 INSTALLED_APPS = [
     "django.contrib.auth",
     "django.contrib.contenttypes",
-    "polymorphic",
     "authentikate",
     "arkitekt_datalayer",
     "test_app",

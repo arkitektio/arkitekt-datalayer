@@ -1,12 +1,14 @@
 import logging
+from collections.abc import Iterable, Iterator
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from django.conf import settings
 from django.db import models
+from django.db.models.fields.related_descriptors import ForwardManyToOneDescriptor
 from django.db.models.functions import Now
+from django.db.models.query import ModelIterable
 from django.utils import timezone
-from polymorphic.models import PolymorphicModel
 
 from arkitekt_datalayer import base_models, sporadik
 from arkitekt_datalayer import digest as digests
@@ -26,10 +28,90 @@ SPARSE_INDEXED_AXIS = sporadik.INDEXED_AXIS
 sparse_layout_path = sporadik.layout_path
 
 
-class DatalayerStore(PolymorphicModel):
-    """An object stored behind the S3-backed datalayer."""
+def as_kinds(
+    rows: "list[DatalayerStore]", annotations: Iterable[str] = ()
+) -> "list[DatalayerStore]":
+    """``rows`` with every base row replaced by its kind's row, in order: one query per kind.
 
-    objects: models.Manager["DatalayerStore"]  # type: ignore[assignment]
+    What a base row was loaded with -- its select_related relations, its annotations -- is
+    carried over. A row of an unknown kind stays the base.
+    """
+    by_kind: dict[str, dict[int, DatalayerStore]] = {}
+    for row in rows:
+        if type(row) is DatalayerStore:
+            by_kind.setdefault(str(row.kind), {})[row.pk] = row
+    if not by_kind:
+        return rows
+    names = list(annotations)
+    known = DatalayerStore.kinds()
+    real: dict[int, DatalayerStore] = {}
+    for kind, held in by_kind.items():
+        model = known.get(kind)
+        if model is None:
+            continue
+        for found in model.objects.filter(pk__in=held):
+            base = held[found.pk]
+            found._state.fields_cache.update(base._state.fields_cache)  # type: ignore[attr-defined] -- a dict, unstubbed
+            for name in names:
+                setattr(found, name, getattr(base, name))
+            real[found.pk] = found
+    return [
+        real.get(row.pk, row) if type(row) is DatalayerStore else row for row in rows
+    ]
+
+
+class StoreIterable(ModelIterable):
+    """Rows of the base come back as their kind, a chunk at a time (``iterator()`` too)."""
+
+    CHUNK = 100
+
+    def __iter__(self) -> Iterator[models.Model]:
+        rows = super().__iter__()
+        queryset = self.queryset  # type: ignore[attr-defined] -- set by BaseIterable, unstubbed
+        if queryset.model is not DatalayerStore:
+            yield from rows
+            return
+        annotations = list(queryset.query.annotations)
+        chunk: list[DatalayerStore] = []
+        for row in rows:
+            chunk.append(cast("DatalayerStore", row))
+            if len(chunk) == self.CHUNK:
+                yield from as_kinds(chunk, annotations)
+                chunk = []
+        yield from as_kinds(chunk, annotations)
+
+
+class StoreQuerySet(models.QuerySet):
+    """Stores as their kinds."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._iterable_class = StoreIterable
+
+    def delete(self) -> tuple[int, dict[str, int]]:
+        """Delete through the base rows: the collector files a batch under its first row's model, so mixed kinds must not reach it."""
+        plain = self._chain()  # type: ignore[attr-defined] -- QuerySet's, unstubbed
+        plain._iterable_class = ModelIterable
+        return models.QuerySet.delete(plain)
+
+
+class DatalayerStore(models.Model):
+    """An object stored behind the S3-backed datalayer.
+
+    One table per kind and this base for what they share. Rows of the base come back as their
+    kind, through ``objects`` and through every FK to the base (:func:`store_fks_as_kinds`);
+    the base manager stays plain, so deletes collect base rows.
+    """
+
+    objects = models.Manager.from_queryset(StoreQuerySet)()
+
+    kind = models.CharField(
+        max_length=100,
+        editable=False,
+        db_default="",
+        default="",
+        help_text="Which kind's table holds the rest of it: the kind's model name, set on save",
+    )
 
     #: The logical datalayer bucket this kind of store lives in -- the key
     #: ``Datalayer.get_bucket_config`` takes, and the value written to the ``bucket`` column.
@@ -41,7 +123,7 @@ class DatalayerStore(PolymorphicModel):
 
     #: Whether ``key`` names a *prefix* -- a directory of objects -- rather than one object.
     #: A ClassVar, so it is not queryable and does not need to be: ``DatalayerStore.objects``
-    #: is polymorphic, so a query returns already-downcast instances and this is read off each.
+    #: returns each row as its kind, and this is read off each.
     #: Read by ``purge_bytes`` to choose object vs prefix deletion, and -- through
     #: ``bucket_key`` above -- by the grant builder to decide whether a grant must cover a whole
     #: tree. **Both halves matter**: a prefix store whose grants are object-scoped cannot list
@@ -282,6 +364,31 @@ class DatalayerStore(PolymorphicModel):
             )
         layer = datalayer or Datalayer()
         return layer.read_object(self.bucket, self.key, max_bytes=max_bytes)
+
+    @classmethod
+    def kinds(cls) -> "dict[str, type[DatalayerStore]]":
+        """Every store kind, by the model name its rows record."""
+        found: dict[str, type[DatalayerStore]] = {}
+        stack = list(cls.__subclasses__())
+        while stack:
+            model = stack.pop()
+            if not model._meta.abstract:  # type: ignore[attr-defined]
+                found[model._meta.model_name] = model  # type: ignore[attr-defined]
+            stack.extend(model.__subclasses__())
+        return found
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        """Record the kind the row is of."""
+        if not self.kind:
+            self.kind = self._meta.model_name  # type: ignore[attr-defined]
+        super().save(*args, **kwargs)
+
+    def as_kind(self) -> "DatalayerStore":
+        """This row as its kind: itself, unless it was read as the base (a ``select_related``)."""
+        if type(self) is not DatalayerStore:
+            return self
+        model = DatalayerStore.kinds().get(str(self.kind))
+        return self if model is None else model.objects.get(pk=self.pk)
 
     def get_upload_file_name(self) -> str:
         """Return the client-visible filename to use in multipart uploads."""
@@ -1184,3 +1291,24 @@ class KulisseStore(DatalayerStore):
                 "populated",
             ]
         )
+
+
+class StoreKindDescriptor(ForwardManyToOneDescriptor):
+    """A forward FK to the base `DatalayerStore` that hands the store back as its kind (prefetches too)."""
+
+    def get_queryset(self, **hints: Any) -> models.QuerySet:  # noqa: ANN401 -- Django's hints
+        return DatalayerStore.objects.db_manager(hints=hints).all()
+
+
+def store_fks_as_kinds() -> None:
+    """Make every forward FK to the base `DatalayerStore`, in any installed app, hand back the kind."""
+    from django.apps import apps
+
+    for model in apps.get_models():
+        for field in model._meta.concrete_fields:  # type: ignore[attr-defined]
+            if (
+                field.is_relation
+                and field.related_model is DatalayerStore
+                and not field.remote_field.parent_link
+            ):
+                setattr(model, field.name, StoreKindDescriptor(field))

@@ -14,7 +14,9 @@ class DatalayerConfig(AppConfig):
     verbose_name = "Datalayer"
 
     def ready(self) -> None:
-        """Purge a deleted store's bytes, whichever way its row went (see :mod:`arkitekt_datalayer.signals`)."""
+        """Purge a deleted store's bytes (see :mod:`arkitekt_datalayer.signals`); read every FK to the base store as its kind."""
         from arkitekt_datalayer import signals
+        from arkitekt_datalayer.models import store_fks_as_kinds
 
         signals.connect()
+        store_fks_as_kinds()
