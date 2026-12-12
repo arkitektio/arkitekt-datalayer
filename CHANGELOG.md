@@ -2,6 +2,17 @@
 
 <!-- version list -->
 
+## v4.0.0 (2026-12-12)
+
+### Features
+
+- Storage tiers: hot, cool, archive and auto per store, moved by apply_tiers
+  ([`ad3790a`](https://github.com/arkitektio/arkitekt-datalayer/commit/ad3790ac214c519be93f653f2b3d7b5e5751aefc))
+
+- Stores carry their kind themselves, without django-polymorphic
+  ([`dcb704a`](https://github.com/arkitektio/arkitekt-datalayer/commit/dcb704a4d331d2f4265507f461d62cdf57906f47))
+
+
 ## v3.2.0 (2026-12-03)
 
 ### Features
