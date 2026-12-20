@@ -126,3 +126,24 @@ def test_files_that_differ_outside_the_windows_share_a_sample_but_not_a_digest()
     assert digest.composite_of_bytes(bytes(data)) != digest.composite_of_bytes(
         bytes(other)
     )
+
+
+def test_a_manifest_digest_is_over_keys_and_object_digests_in_byte_order() -> None:
+    """Every party must get the same value: the order objects were listed in, sizes and ETags change nothing."""
+    entries = [
+        digest.ManifestEntry("c/1", 3, "e1", "aa"),
+        digest.ManifestEntry("c/0", 5, "e0", "bb"),
+        digest.ManifestEntry("zarr.json", 2, "e2", "cc"),
+    ]
+    expected = hashlib.sha256(b"c/0\tbb\nc/1\taa\nzarr.json\tcc\n").hexdigest()
+
+    assert digest.manifest_digest(entries) == expected
+    assert (
+        digest.manifest_digest(
+            [digest.ManifestEntry(e.key, 0, "", e.digest) for e in reversed(entries)]
+        )
+        == expected
+    )
+    assert digest.decode_manifest(digest.encode_manifest(entries)) == sorted(
+        entries, key=lambda e: e.key
+    )

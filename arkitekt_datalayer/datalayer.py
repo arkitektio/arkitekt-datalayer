@@ -4,7 +4,9 @@ import json
 import logging
 import uuid
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar, cast
 
 import boto3
@@ -24,6 +26,10 @@ from arkitekt_datalayer import tiers as tier_module
 from arkitekt_datalayer.configuration import KulissePolicySettings
 from arkitekt_datalayer.digest import CompositeHasher, part_size_for
 
+#: How many HEADs a digest sends at once. boto3 spends ~1 ms of Python per call, so more
+#: threads mostly wait on the GIL.
+HEAD_CONCURRENCY = 32
+
 if TYPE_CHECKING:
     from authentikate.models import User
     from types_boto3_s3.type_defs import (
@@ -41,6 +47,26 @@ logger = logging.getLogger(__name__)
 
 AccessGrant = base_models.AccessGrant
 StoreModel = TypeVar("StoreModel", bound="models.DatalayerStore")
+
+
+@dataclass(frozen=True)
+class ListedObject:
+    """An object as a listing reports it. ``key`` is below the store's key."""
+
+    key: str
+    size: int
+    etag: str
+    last_modified: datetime.datetime
+
+
+@dataclass(frozen=True)
+class ObjectHead:
+    """What a HEAD says about an object: the SHA-256 the store verified, if any."""
+
+    checksum_sha256: str | None
+    size: int
+    last_modified: datetime.datetime
+
 
 #: STS refuses a shorter session, and a refused `AssumeRole` used to fall through to the
 #: service's permanent key -- so a caller asking for five minutes silently got forever.
@@ -213,7 +239,10 @@ class Datalayer:
             "aws_secret_access_key": self.config.secret_key,
             "endpoint_url": self.config.endpoint_url,
             "region_name": self.config.region,
-            "config": Config(signature_version="s3v4"),
+            # Enough connections for the HEADs a digest sends in parallel (`HEAD_CONCURRENCY`).
+            "config": Config(
+                signature_version="s3v4", max_pool_connections=HEAD_CONCURRENCY
+            ),
         }
         if self.config.session_token:
             client_kwargs["aws_session_token"] = self.config.session_token
@@ -2415,6 +2444,8 @@ class Datalayer:
             Key=self.build_object_key(bucket_key, object_path),
             Body=payload,
             ContentType=content_type or "application/octet-stream",
+            # Verified on arrival and read back by a digest, so the payload is not hashed again.
+            ChecksumAlgorithm="SHA256",
         )
 
     def read_object(
@@ -2488,28 +2519,96 @@ class Datalayer:
             digest.update(chunk)
         return "sha256:" + digest.hexdigest()
 
-    def object_checksum(
-        self, bucket_key: str, object_path: str
-    ) -> tuple[str | None, int]:
-        """The SHA-256 checksum the object store verified when the object was written, if any, and its size.
+    def list_store_objects(
+        self, bucket_key: str, object_path: str, *, prefix: bool
+    ) -> "list[ListedObject]":
+        """Every object of a store, as the object store lists it: key below the store's key, size, ETag, LastModified.
+
+        A single-object store lists its one object under the key ``""``, or nothing.
+        """
+        conf = self.get_bucket_config(bucket_key)
+        key = self.build_object_key(bucket_key, object_path)
+        root = key.rstrip("/") + "/" if prefix else key
+        found: list[ListedObject] = []
+        paginator = self._s3.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=conf.bucket, Prefix=root):
+            for item in page.get("Contents", []):
+                name, modified = item.get("Key"), item.get("LastModified")
+                if name is None or (not prefix and name != key):
+                    continue
+                if modified is None:
+                    raise ValueError(
+                        f"The listing gave s3://{conf.bucket}/{name} no LastModified, so a change to it could not be seen."
+                    )
+                found.append(
+                    ListedObject(
+                        key=name[len(root) :] if prefix else "",
+                        size=item.get("Size", 0),
+                        etag=item.get("ETag", "").strip('"'),
+                        last_modified=modified,
+                    )
+                )
+        return found
+
+    def head_objects(
+        self, bucket_key: str, object_path: str, keys: "list[str]", *, prefix: bool
+    ) -> "dict[str, ObjectHead]":
+        """The verified SHA-256 checksum, size and LastModified of each of ``keys``, HEADed in parallel.
 
         Only SHA-256 is read: an SDK that checksummed with CRC32 or CRC64 by default says
         nothing about the digest, and the object is hashed instead.
 
         Raises:
-            FileNotFoundError: If there is no object at the key.
+            FileNotFoundError: If an object is gone.
         """
         conf = self.get_bucket_config(bucket_key)
-        key = self.build_object_key(bucket_key, object_path)
-        try:
-            head = self._s3.head_object(
-                Bucket=conf.bucket, Key=key, ChecksumMode="ENABLED"
+        root = self.build_object_key(bucket_key, object_path)
+
+        def head(relative: str) -> "tuple[str, ObjectHead]":
+            name = root.rstrip("/") + "/" + relative if prefix else root
+            try:
+                response = self._s3.head_object(
+                    Bucket=conf.bucket, Key=name, ChecksumMode="ENABLED"
+                )
+            except Exception as exc:
+                raise FileNotFoundError(
+                    f"No object at s3://{conf.bucket}/{name}, so it has no checksum."
+                ) from exc
+            return relative, ObjectHead(
+                checksum_sha256=response.get("ChecksumSHA256"),
+                size=response["ContentLength"],
+                last_modified=response["LastModified"],
             )
-        except Exception as exc:
-            raise FileNotFoundError(
-                f"No object at s3://{conf.bucket}/{key}, so it has no checksum."
-            ) from exc
-        return head.get("ChecksumSHA256"), head["ContentLength"]
+
+        if len(keys) <= 1:
+            return dict(head(relative) for relative in keys)
+        with ThreadPoolExecutor(min(HEAD_CONCURRENCY, len(keys))) as pool:
+            return dict(pool.map(head, keys))
+
+    def object_digests(
+        self,
+        bucket_key: str,
+        object_path: str,
+        sizes: "dict[str, int]",
+        *,
+        prefix: bool,
+    ) -> "dict[str, str]":
+        """The digest of each object in ``sizes`` (key below the store's key -> size), each streamed once, in parallel.
+
+        hashlib and the socket reads release the GIL, so the threads hash at once.
+        """
+        root = object_path.rstrip("/") + "/" if prefix else object_path
+
+        def digest_of(item: "tuple[str, int]") -> "tuple[str, str]":
+            relative, size = item
+            return relative, self.object_digest(
+                bucket_key, root + relative if prefix else root, size
+            )
+
+        if len(sizes) <= 1:
+            return dict(digest_of(item) for item in sizes.items())
+        with ThreadPoolExecutor(min(HEAD_CONCURRENCY, len(sizes))) as pool:
+            return dict(pool.map(digest_of, sizes.items()))
 
     def object_digest(self, bucket_key: str, object_path: str, size: int) -> str:
         """The digest (:mod:`arkitekt_datalayer.digest`) of an object of ``size`` bytes, streamed once in constant memory.

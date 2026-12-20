@@ -456,14 +456,17 @@ class BigFileStore:
     size_bytes: ByteCount | None = strawberry.field(
         description="How many bytes this store actually holds, measured when its upload was finished. Null while unfinished, or for stores written before this was recorded"
     )
-    original_file_name: str | None
-    content_type: str | None
     digest: str | None = strawberry.field(
-        description="What the bytes are: the hex SHA-256 composite over parts cut at a size that follows from the file's size (`digestAlgorithm`). Two files with the same digest and size hold the same bytes. Null while it is owed"
+        description="What the bytes are (`digestAlgorithm`): an object's SHA-256 composite over parts cut at a size that follows from its size, or a prefix store's SHA-256 over its objects' digests. Two stores with the same digest hold the same bytes. Null while it is owed"
     )
     digest_algorithm: str | None = strawberry.field(
-        description="How `digest` was computed: `sha256-composite`"
+        description="How `digest` was computed: `sha256-composite` or `sha256-manifest`"
     )
+    digest_final_at: datetime.datetime | None = strawberry.field(
+        description="When the digest became final: nothing can write to the store any more, and nothing changed since. Null while it could still change"
+    )
+    original_file_name: str | None
+    content_type: str | None
     sample: str | None = strawberry.field(
         description="A fingerprint of the size and three windows of the file: what a client computes before uploading, to ask whether the file may already be stored. A candidate, not a proof"
     )
@@ -497,6 +500,15 @@ class MediaStore:
     )
     size_bytes: ByteCount | None = strawberry.field(
         description="How many bytes this store actually holds, measured when its upload was finished. Null while unfinished, or for stores written before this was recorded"
+    )
+    digest: str | None = strawberry.field(
+        description="What the bytes are (`digestAlgorithm`): an object's SHA-256 composite over parts cut at a size that follows from its size, or a prefix store's SHA-256 over its objects' digests. Two stores with the same digest hold the same bytes. Null while it is owed"
+    )
+    digest_algorithm: str | None = strawberry.field(
+        description="How `digest` was computed: `sha256-composite` or `sha256-manifest`"
+    )
+    digest_final_at: datetime.datetime | None = strawberry.field(
+        description="When the digest became final: nothing can write to the store any more, and nothing changed since. Null while it could still change"
     )
     original_file_name: str | None
     content_type: str | None
@@ -601,6 +613,15 @@ class SparseStore:
     size_bytes: ByteCount | None = strawberry.field(
         description="How many bytes this store actually holds, measured when its upload was finished. Null while unfinished, or for stores written before this was recorded"
     )
+    digest: str | None = strawberry.field(
+        description="What the bytes are (`digestAlgorithm`): an object's SHA-256 composite over parts cut at a size that follows from its size, or a prefix store's SHA-256 over its objects' digests. Two stores with the same digest hold the same bytes. Null while it is owed"
+    )
+    digest_algorithm: str | None = strawberry.field(
+        description="How `digest` was computed: `sha256-composite` or `sha256-manifest`"
+    )
+    digest_final_at: datetime.datetime | None = strawberry.field(
+        description="When the digest became final: nothing can write to the store any more, and nothing changed since. Null while it could still change"
+    )
     spec: str | None = strawberry.field(
         description="The version of the `sporadik` block this store was accepted under. A spec selects how every byte in the prefix is read, so an unknown one is refused rather than guessed at"
     )
@@ -657,6 +678,15 @@ class FabriksStore:
     size_bytes: ByteCount | None = strawberry.field(
         description="How many bytes this store actually holds, measured when its upload was finished. Null while unfinished, or for stores written before this was recorded"
     )
+    digest: str | None = strawberry.field(
+        description="What the bytes are (`digestAlgorithm`): an object's SHA-256 composite over parts cut at a size that follows from its size, or a prefix store's SHA-256 over its objects' digests. Two stores with the same digest hold the same bytes. Null while it is owed"
+    )
+    digest_algorithm: str | None = strawberry.field(
+        description="How `digest` was computed: `sha256-composite` or `sha256-manifest`"
+    )
+    digest_final_at: datetime.datetime | None = strawberry.field(
+        description="When the digest became final: nothing can write to the store any more, and nothing changed since. Null while it could still change"
+    )
     spec_version: str | None
     grid: JSON | None
     encoding: JSON | None
@@ -699,6 +729,15 @@ class KonnektionStore:
     size_bytes: ByteCount | None = strawberry.field(
         description="How many bytes this store actually holds, measured when its upload was finished. Null while unfinished, or for stores written before this was recorded"
     )
+    digest: str | None = strawberry.field(
+        description="What the bytes are (`digestAlgorithm`): an object's SHA-256 composite over parts cut at a size that follows from its size, or a prefix store's SHA-256 over its objects' digests. Two stores with the same digest hold the same bytes. Null while it is owed"
+    )
+    digest_algorithm: str | None = strawberry.field(
+        description="How `digest` was computed: `sha256-composite` or `sha256-manifest`"
+    )
+    digest_final_at: datetime.datetime | None = strawberry.field(
+        description="When the digest became final: nothing can write to the store any more, and nothing changed since. Null while it could still change"
+    )
     spec_version: str | None
     grid: JSON | None
     encoding: JSON | None
@@ -740,6 +779,15 @@ class ZarrStore:
     )
     size_bytes: ByteCount | None = strawberry.field(
         description="How many bytes this store actually holds, measured when its upload was finished. Null while unfinished, or for stores written before this was recorded"
+    )
+    digest: str | None = strawberry.field(
+        description="What the bytes are (`digestAlgorithm`): an object's SHA-256 composite over parts cut at a size that follows from its size, or a prefix store's SHA-256 over its objects' digests. Two stores with the same digest hold the same bytes. Null while it is owed"
+    )
+    digest_algorithm: str | None = strawberry.field(
+        description="How `digest` was computed: `sha256-composite` or `sha256-manifest`"
+    )
+    digest_final_at: datetime.datetime | None = strawberry.field(
+        description="When the digest became final: nothing can write to the store any more, and nothing changed since. Null while it could still change"
     )
     shape: list[int]
     chunks: list[int] = strawberry.field(
@@ -788,6 +836,15 @@ class ParquetStore:
     )
     size_bytes: ByteCount | None = strawberry.field(
         description="How many bytes this store actually holds, measured when its upload was finished. Null while unfinished, or for stores written before this was recorded"
+    )
+    digest: str | None = strawberry.field(
+        description="What the bytes are (`digestAlgorithm`): an object's SHA-256 composite over parts cut at a size that follows from its size, or a prefix store's SHA-256 over its objects' digests. Two stores with the same digest hold the same bytes. Null while it is owed"
+    )
+    digest_algorithm: str | None = strawberry.field(
+        description="How `digest` was computed: `sha256-composite` or `sha256-manifest`"
+    )
+    digest_final_at: datetime.datetime | None = strawberry.field(
+        description="When the digest became final: nothing can write to the store any more, and nothing changed since. Null while it could still change"
     )
     original_file_name: str | None
     content_type: str | None
@@ -895,6 +952,15 @@ class KulisseStore:
     )
     size_bytes: ByteCount | None = strawberry.field(
         description="How many bytes the model holds, measured when its upload was finished. Null while unfinished"
+    )
+    digest: str | None = strawberry.field(
+        description="What the bytes are (`digestAlgorithm`): the SHA-256 composite over parts cut at a size that follows from its size. Not `ref`, which is the plain SHA-256. Null while it is owed"
+    )
+    digest_algorithm: str | None = strawberry.field(
+        description="How `digest` was computed: `sha256-composite`"
+    )
+    digest_final_at: datetime.datetime | None = strawberry.field(
+        description="When the digest became final: nothing can write to the store any more, and nothing changed since. Null while it could still change"
     )
     original_file_name: str | None
     ref: str | None = strawberry.field(

@@ -129,19 +129,19 @@ async def test_a_large_upload_without_checksums_is_owed_to_the_job(
 
     def backlog() -> dict[str, int]:
         out = StringIO()
-        call_command("digest_bigfiles", "--backlog", stdout=out)
+        call_command("digest_stores", "--backlog", stdout=out)
         return json.loads(out.getvalue())
 
     from asgiref.sync import sync_to_async
 
     assert await sync_to_async(backlog)() == {"items": 1, "bytes": len(data)}
-    await sync_to_async(call_command)("digest_bigfiles", stdout=StringIO())
+    await sync_to_async(call_command)("digest_stores", stdout=StringIO())
     store = await models.BigFileStore.objects.aget(id=grant["store"])
     assert store.digest == digest.composite_of_bytes(data)
     assert store.digested_at is not None
     assert await sync_to_async(backlog)() == {"items": 0, "bytes": 0}
     # Run again, it has nothing to do.
-    await sync_to_async(call_command)("digest_bigfiles", stdout=StringIO())
+    await sync_to_async(call_command)("digest_stores", stdout=StringIO())
 
 
 async def test_the_job_starts_nothing_after_its_deadline(
@@ -162,7 +162,7 @@ async def test_the_job_starts_nothing_after_its_deadline(
 
     out = StringIO()
     await sync_to_async(call_command)(
-        "digest_bigfiles", "--until", "2000-01-01T00:00:00+00:00", stdout=out
+        "digest_stores", "--until", "2000-01-01T00:00:00+00:00", stdout=out
     )
 
     store = await models.BigFileStore.objects.aget(id=grant["store"])

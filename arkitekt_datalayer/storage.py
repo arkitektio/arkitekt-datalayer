@@ -32,7 +32,7 @@ from django.db.models.deletion import Collector
 from django.db.models.fields.related import ForeignKey, ManyToManyField
 from django.utils import timezone
 
-from arkitekt_datalayer.models import DatalayerStore
+from arkitekt_datalayer.models import DatalayerStore, ObjectManifest
 
 
 def _store_fields(model: type) -> list[str]:
@@ -64,6 +64,8 @@ def referrers_of(store: DatalayerStore) -> list[tuple[str, int]]:
 
     found = []
     for relation in real._meta.related_objects:
+        if relation.related_model is ObjectManifest:
+            continue  # the store's own record of its objects, not a row that wants them
         accessor = relation.get_accessor_name()
         if accessor is None:
             continue

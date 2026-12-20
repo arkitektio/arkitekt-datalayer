@@ -4,7 +4,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.db.models.fields.related_descriptors import ForwardManyToOneDescriptor
 from django.db.models.functions import Now
 from django.db.models.query import ModelIterable
@@ -14,7 +14,12 @@ from arkitekt_datalayer import base_models, sporadik
 from arkitekt_datalayer import digest as digests
 from arkitekt_datalayer import fabriks as fabriks_format
 from arkitekt_datalayer import konnektion as konnektion_format
-from arkitekt_datalayer.datalayer import AccessGrant, Datalayer, load_config
+from arkitekt_datalayer.datalayer import (
+    AccessGrant,
+    Datalayer,
+    ListedObject,
+    load_config,
+)
 from arkitekt_datalayer.tiers import StorageTier
 
 if TYPE_CHECKING:
@@ -251,6 +256,47 @@ class DatalayerStore(models.Model):
             "and a ceiling at finish: a store that delivered more is refused and its bytes deleted"
         ),
     )
+    # Nullable for the reason `populated` gives, and because a store without a digest is one
+    # not hashed yet, not a broken one.
+    digest = models.CharField(
+        max_length=64,
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text=(
+            "What the bytes are (`digest_algorithm`): an object's SHA-256 composite over parts cut at `digest.part_size_for(size)`, or a prefix store's SHA-256 over its "
+            "manifest. Read off the object store's verified checksums where the upload sent them, hashed here otherwise. Null while owed"
+        ),
+    )
+    digest_algorithm = models.CharField(
+        max_length=64,
+        null=True,
+        blank=True,
+        help_text="How `digest` was computed: `sha256-composite` or `sha256-manifest`",
+    )
+    digested_at = models.DateTimeField(
+        null=True, blank=True, help_text="When `digest` was recorded. Null while owed"
+    )
+    digest_newest_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="The newest `LastModified` among the hashed objects, on the object store's clock. A later one means an object changed after the digest",
+    )
+    digest_final_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text=(
+            "When the digest became final: the upload grant had expired, so nothing can write here any more, and nothing had changed since it was taken. "
+            "Null while it could still change"
+        ),
+    )
+
+    #: Objects no larger than this in total are hashed when an upload is finished, if the
+    #: object store did not already vouch for their digests. The rest is owed to `digest_stores`.
+    inline_digest_bytes: ClassVar[int] = 64 * 1024 * 1024
+    #: A prefix store with more objects than this is digested by `digest_stores`, not by its
+    #: finish: each object costs a HEAD.
+    inline_digest_objects: ClassVar[int] = 256
 
     def build_store_path(self, datalayer: Datalayer | None = None) -> str:
         """Return the canonical object-store URI for this store."""
@@ -422,6 +468,23 @@ class DatalayerStore(models.Model):
             )
             return None
 
+    def measured_listing(self, datalayer: Datalayer) -> "list[ListedObject] | None":
+        """The prefix's objects, or ``None`` if they could not be listed. Never raises.
+
+        :meth:`measured_size` for a prefix store, keeping the listing so the digest that
+        follows does not list again.
+        """
+        try:
+            return datalayer.list_store_objects(self.bucket, self.key, prefix=True)
+        except Exception:
+            logger.warning(
+                "Could not list the objects of %s store %s; leaving size_bytes unset.",
+                self.bucket,
+                self.pk,
+                exc_info=True,
+            )
+            return None
+
     def measure_declared(self, datalayer: Datalayer) -> int:
         """Measure a single-object store strictly, and refuse one over the size it declared.
 
@@ -477,6 +540,195 @@ class DatalayerStore(models.Model):
         layer = datalayer or Datalayer()
         return layer.read_object(self.bucket, self.key, max_bytes=max_bytes)
 
+    def record_digest(
+        self,
+        datalayer: Datalayer | None = None,
+        *,
+        stream: bool = False,
+        listed: "list[ListedObject] | None" = None,
+    ) -> bool:
+        """Record what the bytes are, as far as that is cheap -- or, with ``stream``, whatever it costs.
+
+        One listing, then a HEAD per object (in parallel) for the SHA-256 the object store
+        verified when the object was written. An object without a usable one is streamed
+        once, when the store is small (:attr:`inline_digest_bytes`) or ``stream`` says to.
+        A prefix store over :attr:`inline_digest_objects` is left owed unless ``stream``.
+
+        Returns:
+            Whether the store now has its digest. Not when an object changed during the
+            read, or when the rest is owed.
+
+        Raises:
+            FileNotFoundError: If a single-object store has no object, or one vanished.
+            ValueError: If an object is not the size it was listed at.
+        """
+        layer = datalayer or Datalayer()
+        started = timezone.now()
+        if listed is None:
+            listed = layer.list_store_objects(
+                self.bucket, self.key, prefix=self.is_prefix
+            )
+        if not self.is_prefix and not listed:
+            raise FileNotFoundError(
+                f"{type(self).__name__} {self.pk} has no object, so there is nothing to digest."
+            )
+        if self.is_prefix and not stream and len(listed) > self.inline_digest_objects:
+            return False
+        heads = layer.head_objects(
+            self.bucket, self.key, [item.key for item in listed], prefix=self.is_prefix
+        )
+        found: dict[str, str] = {}
+        for item in listed:
+            head = heads[item.key]
+            # HEAD's LastModified has whole seconds, the listing's milliseconds.
+            if (
+                head.size != item.size
+                or head.last_modified > item.last_modified.replace(microsecond=0)
+            ):
+                return False  # written again since the listing: next time
+            digest = digests.digest_from_checksum(head.checksum_sha256, item.size)
+            if digest is not None:
+                found[item.key] = digest
+        missing = {item.key: item.size for item in listed if item.key not in found}
+        if missing and not stream and sum(missing.values()) > self.inline_digest_bytes:
+            return False
+        found.update(
+            layer.object_digests(self.bucket, self.key, missing, prefix=self.is_prefix)
+        )
+
+        entries = [
+            digests.ManifestEntry(item.key, item.size, item.etag, found[item.key])
+            for item in listed
+        ]
+        if self.is_prefix:
+            self.digest = digests.manifest_digest(entries)
+            self.digest_algorithm = digests.MANIFEST_ALGORITHM
+        else:
+            self.digest = entries[0].digest
+            self.digest_algorithm = digests.ALGORITHM
+        now = timezone.now()
+        self.digested_at = now
+        self.digest_newest_at = max(
+            (item.last_modified for item in listed), default=None
+        )
+        # A grant that had expired before the listing can have written nothing since.
+        closed = self.upload_expires_at is None or self.upload_expires_at <= started
+        self.digest_final_at = now if closed else None
+        with transaction.atomic():
+            ObjectManifest.objects.update_or_create(
+                store_id=self.pk,
+                defaults={
+                    "entries": digests.encode_manifest(entries),
+                    "entry_count": len(entries),
+                },
+            )
+            self.save(update_fields=self.DIGEST_FIELDS)
+        return True
+
+    DIGEST_FIELDS: ClassVar[list[str]] = [
+        "digest",
+        "digest_algorithm",
+        "digested_at",
+        "digest_newest_at",
+        "digest_final_at",
+    ]
+
+    def try_record_digest(
+        self,
+        datalayer: Datalayer | None = None,
+        *,
+        listed: "list[ListedObject] | None" = None,
+    ) -> None:
+        """:meth:`record_digest`, as a finish does it: a failure leaves the digest owed and the upload finished.
+
+        ``listed`` is a listing the finish already made, so the prefix is not listed twice.
+        """
+        if self.digest is not None:
+            return
+        try:
+            self.record_digest(datalayer, listed=listed)
+        except Exception:
+            logger.warning(
+                "%s %s was finished, but its digest could not be recorded; `digest_stores` will try again.",
+                type(self).__name__,
+                self.pk,
+                exc_info=True,
+            )
+
+    def finalize_digest(self, datalayer: Datalayer | None = None) -> bool | None:
+        """Make the digest final once the grant has expired, if nothing changed since it was taken.
+
+        One listing, no HEAD and no read: the same keys, sizes and ETags as the manifest, and
+        nothing modified after :attr:`digest_newest_at`. A store that changed loses its digest,
+        which is owed again.
+
+        Returns:
+            ``True`` when final, ``False`` when the digest was dropped, ``None`` when it is too
+            early (the grant is still valid) or there is no digest.
+        """
+        if self.digest is None or self.digest_final_at is not None:
+            return None
+        started = timezone.now()
+        if self.upload_expires_at is not None and self.upload_expires_at > started:
+            return None
+        layer = datalayer or Datalayer()
+        listed = layer.list_store_objects(self.bucket, self.key, prefix=self.is_prefix)
+        manifest = ObjectManifest.objects.filter(store_id=self.pk).first()
+        if manifest is None and self.adopt_legacy_digest(listed):
+            return True
+        recorded = (
+            {(entry.key, entry.size, entry.etag) for entry in manifest.decoded()}
+            if manifest is not None
+            else None
+        )
+        newest = max((item.last_modified for item in listed), default=None)
+        unchanged = (
+            recorded == {(item.key, item.size, item.etag) for item in listed}
+            and newest == self.digest_newest_at
+        )
+        if unchanged:
+            self.digest_final_at = timezone.now()
+            self.save(update_fields=["digest_final_at"])
+            return True
+        logger.warning(
+            "%s %s changed after its digest was taken; it is owed again.",
+            type(self).__name__,
+            self.pk,
+        )
+        with transaction.atomic():
+            ObjectManifest.objects.filter(store_id=self.pk).delete()
+            self.digest = self.digest_algorithm = None
+            self.digested_at = self.digest_newest_at = None
+            self.save(update_fields=self.DIGEST_FIELDS)
+        return False
+
+    def adopt_legacy_digest(self, listed: "list[ListedObject]") -> bool:
+        """Make final a big-file digest recorded before manifests existed, if the object is older than it.
+
+        Compares the object store's clock with ours, which only these rows need: everything
+        digested since carries its own `digest_newest_at`.
+        """
+        if (
+            self.is_prefix
+            or len(listed) != 1
+            or self.digested_at is None
+            or listed[0].last_modified > self.digested_at
+        ):
+            return False
+        item = listed[0]
+        with transaction.atomic():
+            ObjectManifest.objects.create(
+                store_id=self.pk,
+                entries=digests.encode_manifest(
+                    [digests.ManifestEntry("", item.size, item.etag, str(self.digest))]
+                ),
+                entry_count=1,
+            )
+            self.digest_newest_at = item.last_modified
+            self.digest_final_at = timezone.now()
+            self.save(update_fields=["digest_newest_at", "digest_final_at"])
+        return True
+
     @classmethod
     def kinds(cls) -> "dict[str, type[DatalayerStore]]":
         """Every store kind, by the model name its rows record."""
@@ -517,29 +769,7 @@ class BigFileStore(DatalayerStore):
 
     bucket_key: ClassVar[str] = "bigfile"
 
-    #: An object no larger than this is hashed whole when its upload is finished, if the
-    #: object store did not already vouch for its digest. A larger one is owed to
-    #: ``digest_bigfiles``: finishing an upload should not read gigabytes.
-    inline_digest_bytes: ClassVar[int] = 64 * 1024 * 1024
-
-    # Every column nullable: rows are also inserted by raw SQL (rekuest's takt), and a store
-    # without a digest is one not hashed yet, not a broken one.
-    digest = models.CharField(
-        max_length=64,
-        null=True,
-        blank=True,
-        db_index=True,
-        help_text=(
-            "What the bytes are: the hex SHA-256 composite over parts cut at `digest.part_size_for(size)` (`digest_algorithm`). Two stores with the same digest and "
-            "size hold the same bytes. Null while owed: read off the object store's own verified checksum when the upload used the advertised parts, hashed here otherwise"
-        ),
-    )
-    digest_algorithm = models.CharField(
-        max_length=64,
-        null=True,
-        blank=True,
-        help_text="How `digest` was computed (`sha256-composite`), so that a later definition can sit beside this one",
-    )
+    # Nullable: rows are also inserted by raw SQL (rekuest's takt).
     sample = models.CharField(
         max_length=64,
         null=True,
@@ -550,63 +780,48 @@ class BigFileStore(DatalayerStore):
             "the file may already be stored. A candidate, not a proof -- the digest settles it"
         ),
     )
-    digested_at = models.DateTimeField(
-        null=True,
-        blank=True,
-        help_text="When `digest` was recorded. Null while it is owed",
-    )
 
     def grant_read_access(self, datalayer: Datalayer) -> base_models.BigFileAccessGrant:
         """Return temporary credentials for reading this big file."""
         return datalayer.generate_bigfile_access_grant(self)
 
     def record_digest(
-        self, datalayer: Datalayer | None = None, *, stream: bool = False
+        self,
+        datalayer: Datalayer | None = None,
+        *,
+        stream: bool = False,
+        listed: "list[ListedObject] | None" = None,
     ) -> bool:
-        """Record what the bytes are, as far as that is cheap -- or, with ``stream``, whatever it costs.
-
-        The sample is always read here (three windows). The digest is taken from the object
-        store's verified checksum when the upload made one this definition can read
-        (:func:`digest.digest_from_checksum`); otherwise the object is streamed once, when it
-        is small (:attr:`inline_digest_bytes`) or ``stream`` says to, and left owed when not.
-
-        Returns:
-            Whether the store now has its digest.
-
-        Raises:
-            FileNotFoundError: If there is no object.
-            ValueError: If the object is not the size it was measured at.
-        """
+        """The sample (three windows) when it is missing, then the digest as every store records it."""
         layer = datalayer or Datalayer()
-        checksum, size = layer.object_checksum(self.bucket, self.key)
-        fields = ["size_bytes", "sample"]
-        self.size_bytes = size
-        self.sample = digests.sample_of(
-            size,
-            lambda start, length: layer.read_object_range(
-                self.bucket, self.key, start, length
-            ),
-        )
-        found = digests.digest_from_checksum(checksum, size)
-        if found is None and (stream or size <= self.inline_digest_bytes):
-            found = layer.object_digest(self.bucket, self.key, size)
-        if found is not None:
-            self.digest = found
-            self.digest_algorithm = digests.ALGORITHM
-            self.digested_at = timezone.now()
-            fields += ["digest", "digest_algorithm", "digested_at"]
-        self.save(update_fields=fields)
-        return found is not None
-
-    def try_record_digest(self, datalayer: Datalayer | None = None) -> None:
-        """:meth:`record_digest`, as a finish does it: a failure leaves the digest owed and the upload finished."""
+        if self.sample is None:
+            size = self.measure_bytes(layer)
+            self.sample = digests.sample_of(
+                size,
+                lambda start, length: layer.read_object_range(
+                    self.bucket, self.key, start, length
+                ),
+            )
+            self.save(update_fields=["sample"])
         if self.digest is not None:
+            return True
+        return super().record_digest(layer, stream=stream, listed=listed)
+
+    def try_record_digest(
+        self,
+        datalayer: Datalayer | None = None,
+        *,
+        listed: "list[ListedObject] | None" = None,
+    ) -> None:
+        """As every store does it, and also when only the sample is missing."""
+        if self.sample is not None:
+            super().try_record_digest(datalayer, listed=listed)
             return
         try:
-            self.record_digest(datalayer)
+            self.record_digest(datalayer, listed=listed)
         except Exception:
             logger.warning(
-                "BigFileStore %s was finished, but its digest could not be recorded; `digest_bigfiles` will try again.",
+                "BigFileStore %s was finished, but its digest could not be recorded; `digest_stores` will try again.",
                 self.pk,
                 exc_info=True,
             )
@@ -667,6 +882,7 @@ class MediaStore(DatalayerStore):
         self.size_bytes = self.measure_declared(layer)
         self.populated = True
         self.save(update_fields=["path", "populated", "size_bytes"])
+        self.try_record_digest(layer)
 
     def put_file(self, datalayer: Datalayer, file: "FileobjTypeDef") -> None:
         """Upload a file with the service credentials and finalize the store."""
@@ -779,9 +995,9 @@ class ZarrStore(DatalayerStore):
         # one point both entry paths reach: the `finish*Upload` mutations and the core
         # create mutations, which call this directly. Non-fatal, and it never overwrites a
         # recorded size with null -- see `measured_size`.
-        measured = self.measured_size(datalayer)
-        if measured is not None:
-            self.size_bytes = measured
+        listed = self.measured_listing(layer)
+        if listed is not None:
+            self.size_bytes = sum(item.size for item in listed)
         self.populated = True
         self.save(
             update_fields=[
@@ -801,6 +1017,7 @@ class ZarrStore(DatalayerStore):
                 "size_bytes",
             ]
         )
+        self.try_record_digest(layer, listed=listed)
 
 
 class ParquetStore(DatalayerStore):
@@ -864,6 +1081,7 @@ class ParquetStore(DatalayerStore):
             self.size_bytes = measured
         self.populated = True
         self.save(update_fields=["path", "columns", "populated", "size_bytes"])
+        self.try_record_digest(layer)
 
 
 class FabriksStore(DatalayerStore):
@@ -974,9 +1192,9 @@ class FabriksStore(DatalayerStore):
         # one point both entry paths reach: the `finish*Upload` mutations and the core
         # create mutations, which call this directly. Non-fatal, and it never overwrites a
         # recorded size with null -- see `measured_size`.
-        measured = self.measured_size(datalayer)
-        if measured is not None:
-            self.size_bytes = measured
+        listed = self.measured_listing(layer)
+        if listed is not None:
+            self.size_bytes = sum(item.size for item in listed)
         self.populated = True
         self.save(
             update_fields=[
@@ -991,6 +1209,7 @@ class FabriksStore(DatalayerStore):
                 "size_bytes",
             ]
         )
+        self.try_record_digest(layer, listed=listed)
 
 
 class KonnektionStore(DatalayerStore):
@@ -1130,9 +1349,9 @@ class KonnektionStore(DatalayerStore):
         # one point both entry paths reach: the `finish*Upload` mutations and the core
         # create mutations, which call this directly. Non-fatal, and it never overwrites a
         # recorded size with null -- see `measured_size`.
-        measured = self.measured_size(datalayer)
-        if measured is not None:
-            self.size_bytes = measured
+        listed = self.measured_listing(layer)
+        if listed is not None:
+            self.size_bytes = sum(item.size for item in listed)
         self.populated = True
         self.save(
             update_fields=[
@@ -1148,6 +1367,7 @@ class KonnektionStore(DatalayerStore):
                 "size_bytes",
             ]
         )
+        self.try_record_digest(layer, listed=listed)
 
 
 class SparseStore(DatalayerStore):
@@ -1252,9 +1472,9 @@ class SparseStore(DatalayerStore):
         # one point both entry paths reach: the `finish*Upload` mutations and the core
         # create mutations, which call this directly. Non-fatal, and it never overwrites a
         # recorded size with null -- see `measured_size`.
-        measured = self.measured_size(datalayer)
-        if measured is not None:
-            self.size_bytes = measured
+        listed = self.measured_listing(layer)
+        if listed is not None:
+            self.size_bytes = sum(item.size for item in listed)
         self.populated = True
         self.save(
             update_fields=[
@@ -1266,6 +1486,7 @@ class SparseStore(DatalayerStore):
                 "size_bytes",
             ]
         )
+        self.try_record_digest(layer, listed=listed)
 
     @property
     def encodings(self) -> list[str]:
@@ -1403,6 +1624,26 @@ class KulisseStore(DatalayerStore):
                 "populated",
             ]
         )
+        self.try_record_digest(layer)
+
+
+class ObjectManifest(models.Model):
+    """The objects a store's digest was taken over, each with its digest. Read only for an export or a check, never with the store."""
+
+    store = models.OneToOneField(
+        DatalayerStore,
+        on_delete=models.CASCADE,
+        primary_key=True,
+        related_name="object_manifest",
+    )
+    entries = models.BinaryField(
+        help_text='zlib over `<key>\\t<size>\\t<etag>\\t<digest>` lines in key order (`digest.encode_manifest`); keys are below the store\'s key, `""` for a single object'
+    )
+    entry_count = models.PositiveIntegerField(help_text="How many objects")
+
+    def decoded(self) -> list[digests.ManifestEntry]:
+        """The entries, in key order."""
+        return digests.decode_manifest(bytes(self.entries))
 
 
 class StoreKindDescriptor(ForwardManyToOneDescriptor):

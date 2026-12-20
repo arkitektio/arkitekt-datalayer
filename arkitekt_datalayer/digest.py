@@ -1,4 +1,7 @@
-"""What a single-object store's bytes are: its canonical digest, and the sampled fingerprint.
+"""What a store's bytes are: an object's canonical digest, a prefix store's manifest digest, and the sampled fingerprint.
+
+A prefix store (a zarr, a fabriks tree) is digested by :func:`manifest_digest` over its objects'
+digests, so it is never read as a whole either.
 
 Two values, for two questions, and both computed the same way by every party -- the server,
 the app, the Python client -- so this module is the reference they are written against.
@@ -27,7 +30,9 @@ size and in those windows are almost always the same file, and the digest settle
 import base64
 import binascii
 import hashlib
+import zlib
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 
 MiB = 1024 * 1024
 
@@ -183,3 +188,64 @@ def sample_of(size: int, read: Callable[[int, int], bytes]) -> str:
 def sample_of_bytes(data: bytes) -> str:
     """The sample of ``data`` held whole in memory."""
     return sample_of(len(data), lambda start, length: data[start : start + length])
+
+
+#: The name a prefix store's digest is stored under: the SHA-256 over its manifest lines.
+MANIFEST_ALGORITHM = "sha256-manifest"
+
+
+@dataclass(frozen=True)
+class ManifestEntry:
+    """One object of a store: its key below the store's key, size, ETag and digest.
+
+    The ETag is not part of any digest. It is kept so a later listing can tell, without
+    reading or HEADing anything, whether the object is still the one that was hashed.
+    """
+
+    key: str
+    size: int
+    etag: str
+    digest: str
+
+
+def _checked_key(key: str) -> str:
+    if "\t" in key or "\n" in key:
+        raise ValueError(
+            f"The object key {key!r} holds a tab or a newline, so a manifest line could not say where it ends."
+        )
+    return key
+
+
+def sorted_entries(entries: Iterable[ManifestEntry]) -> list[ManifestEntry]:
+    """``entries`` in manifest order: by key, as UTF-8 bytes (the order S3 lists in)."""
+    return sorted(entries, key=lambda entry: entry.key.encode())
+
+
+def manifest_digest(entries: Iterable[ManifestEntry]) -> str:
+    """The digest of a prefix store: SHA-256 over ``<key>\\t<object digest>\\n`` per object, in key order.
+
+    Each object's digest is its :data:`ALGORITHM` digest, so the objects themselves are never
+    read to compute this. Sizes and ETags are not part of it.
+    """
+    outer = hashlib.sha256()
+    for entry in sorted_entries(entries):
+        outer.update(f"{_checked_key(entry.key)}\t{entry.digest}\n".encode())
+    return outer.hexdigest()
+
+
+def encode_manifest(entries: Iterable[ManifestEntry]) -> bytes:
+    """``entries`` as stored: zlib over ``<key>\\t<size>\\t<etag>\\t<digest>\\n`` lines, in key order."""
+    text = "".join(
+        f"{_checked_key(entry.key)}\t{entry.size}\t{entry.etag}\t{entry.digest}\n"
+        for entry in sorted_entries(entries)
+    )
+    return zlib.compress(text.encode(), 6)
+
+
+def decode_manifest(blob: bytes) -> list[ManifestEntry]:
+    """The entries :func:`encode_manifest` stored, in key order."""
+    entries = []
+    for line in zlib.decompress(blob).decode().splitlines():
+        key, size, etag, digest = line.split("\t")
+        entries.append(ManifestEntry(key, int(size), etag, digest))
+    return entries
