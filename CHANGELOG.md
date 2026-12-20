@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v4.1.0 (2026-12-20)
+
+### Features
+
+- Every store kind records a digest, read off the object store's verified checksums
+  ([`8c06026`](https://github.com/arkitektio/arkitekt-datalayer/commit/8c06026d589a15db49f6b33182b64fe39e43bb08))
+
+
 ## v4.0.0 (2026-12-12)
 
 ### Features
